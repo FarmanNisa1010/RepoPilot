@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
 
 DEFAULT_GEMINI_MODEL = "gemini/gemini-3.8-flash"
+# These are GA model IDs listed in the current Gemini model lifecycle catalog.
+# Keep a documented CrewAI-compatible model first in the fallback chain.
 GEMINI_MODEL_FALLBACKS = (
-    "gemini/gemini-3.5-flash-lite",
     "gemini/gemini-3.6-flash",
+    "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-3.5-flash",
 )
 
 
@@ -77,31 +81,43 @@ def _is_transient_error(error_text: str) -> bool:
     return any(
         marker in lowered
         for marker in (
-            "429",
-            "503",
-            "resource_exhausted",
-            "unavailable",
-            "rate limit",
-            "too many requests",
-            "quota exceeded",
-            "high demand",
-            "temporarily busy",
-            "overloaded",
-            "internal error",
+            "429", "500", "502", "503", "504", "resource_exhausted",
+            "unavailable", "rate limit", "too many requests", "quota exceeded",
+            "high demand", "temporarily busy", "overloaded", "internal error",
+            "deadline exceeded", "timed out", "timeout", "connection reset",
         )
     )
 
 
-def _safe_provider_error(error_text: str) -> str:
-    lowered = error_text.lower()
+def _redact_error(error_text: str, api_key: str = "") -> str:
+    """Remove credentials and keep a short, useful provider diagnostic."""
+    message = str(error_text or "Unknown provider error")
+    if api_key:
+        message = message.replace(api_key, "[REDACTED_API_KEY]")
+    message = re.sub(r"AIza[0-9A-Za-z_\-]{20,}", "[REDACTED_API_KEY]", message)
+    message = re.sub(r"(?i)(Bearer\s+)[^\s,;]+", r"\1[REDACTED]", message)
+    message = re.sub(r"(?i)(api[_ -]?key[\"'=:\s]+)[^\s,;\"']+", r"\1[REDACTED]", message)
+    return " ".join(message.split())[:500]
+
+
+def _safe_provider_error(error_text: str, api_key: str = "") -> str:
+    lowered = (error_text or "").lower()
+    diagnostic = _redact_error(error_text, api_key)
     if any(token in lowered for token in ("api_key_invalid", "invalid api key", "unauthenticated", "401")):
-        return "Gemini rejected the API key. Revalidate it in the sidebar."
+        return "Gemini rejected the API key. Create/check the key in Google AI Studio, then revalidate it. Details: " + diagnostic
     if "403" in lowered or "permission_denied" in lowered or "permission denied" in lowered:
-        return "Gemini denied access for this Google project. Check API access, key restrictions and project status in Google AI Studio."
-    if _is_transient_error(error_text):
-        return "Gemini is currently rate-limited or unavailable. Retry after a short pause; the configured fallback models were also attempted."
-    # Avoid showing raw SDK exception text because provider errors can contain request metadata.
-    return "The Gemini request failed. Check the model access and API key, then try again."
+        return "Gemini denied access for this Google project. Check the Generative Language API, key restrictions and project status. Details: " + diagnostic
+    if "429" in lowered or "resource_exhausted" in lowered or "quota" in lowered or "rate limit" in lowered:
+        return "Gemini quota/rate limit is exhausted for the attempted models. Check Google AI Studio usage limits or retry after the quota reset. Details: " + diagnostic
+    if "404" in lowered or "not found" in lowered or "unsupported model" in lowered:
+        return "The selected Gemini model is not available to this API project. Choose another model from the sidebar. Details: " + diagnostic
+    if "503" in lowered or "unavailable" in lowered or "high demand" in lowered or "overloaded" in lowered:
+        return "Gemini is temporarily unavailable. The app attempted fallback models; retry later. Details: " + diagnostic
+    if "timeout" in lowered or "deadline exceeded" in lowered:
+        return "The Gemini request timed out. Retry once; if it continues, check Streamlit deployment logs and network access. Details: " + diagnostic
+    if "crewai" in lowered and ("import" in lowered or "module" in lowered):
+        return "CrewAI could not be imported. Reinstall the dependencies from requirements.txt and restart the app. Details: " + diagnostic
+    return "The CrewAI/Gemini run failed. The detailed error is shown below; check the model, dependency versions and deployment logs. Details: " + diagnostic
 
 
 def _run_one_model(
@@ -121,7 +137,7 @@ def _run_one_model(
             "CrewAI is not installed. Run `pip install -r requirements.txt` and restart the app."
         ) from exc
 
-    llm = LLM(model=model, api_key=api_key.strip(), timeout=100, max_tokens=3600)
+    llm = LLM(model=model, api_key=api_key.strip(), timeout=120, max_output_tokens=3600)
 
     # Exactly one agent is created per run; all repository tools belong to this agent.
     RepositoryAnalystAgent = Agent(
@@ -193,8 +209,10 @@ Expected output: a clear, technically useful Markdown response. Do not output JS
         except Exception as exc:
             last_error = exc
             message = str(exc)
-            if _is_transient_error(message) and attempt < retries:
-                time.sleep(min(2**attempt, 8))
+            lowered = message.lower()
+            hard_quota = any(token in lowered for token in ("429", "resource_exhausted", "quota exceeded"))
+            if _is_transient_error(message) and not hard_quota and attempt < min(retries, 1):
+                time.sleep(min(2**attempt, 4))
                 continue
             break
 
@@ -240,8 +258,8 @@ def ask_repository_analyst(
             last_error_text = str(exc)
             lowered = last_error_text.lower()
             if any(token in lowered for token in ("api_key_invalid", "invalid api key", "unauthenticated", "401", "403", "permission_denied")):
-                raise GeminiServiceError(_safe_provider_error(last_error_text)) from exc
+                raise GeminiServiceError(_safe_provider_error(last_error_text, api_key)) from exc
             # A model may be unavailable to a particular Google project. Continue with the next ID.
             continue
 
-    raise GeminiServiceError(_safe_provider_error(last_error_text))
+    raise GeminiServiceError(_safe_provider_error(last_error_text, api_key))
